@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect, useSyncExternalStore } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 
 interface UseVoiceInputReturn {
   isListening: boolean;
@@ -12,41 +12,29 @@ interface UseVoiceInputReturn {
   hasMounted: boolean;
 }
 
-type SpeechRecognitionConstructor = {
-  new (): SpeechRecognition;
-};
-
-const getSpeechRecognitionConstructor = (): SpeechRecognitionConstructor | null => {
-  if (typeof window === "undefined") {
-    return null;
-  }
-
-  return (
-    window.SpeechRecognition ??
-    window.webkitSpeechRecognition ??
-    null
-  );
-};
-
 export const useVoiceInput = (
   onFinalTranscript?: (text: string) => void,
 ): UseVoiceInputReturn => {
+  const [hasMounted, setHasMounted] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState("");
   const [finalTranscript, setFinalTranscript] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const hasMounted = useSyncExternalStore(
-    () => () => {},
-    () => true,
-    () => false,
-  );
-  const isSupported = hasMounted && getSpeechRecognitionConstructor() !== null;
+  const [isSupported, setIsSupported] = useState(false);
 
-  const recognitionRef = useRef<SpeechRecognition | null>(null);
-  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const finalTranscriptRef = useRef("");
+  const recognitionRef = useRef<any>(null);
+  const pauseTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const finalTranscriptRef = useRef<string>("");
   const isStoppingRef = useRef(false);
   const isStartingRef = useRef(false);
+
+  useEffect(() => {
+    setHasMounted(true);
+    setIsSupported(
+      typeof window !== "undefined" &&
+        ("SpeechRecognition" in window || "webkitSpeechRecognition" in window),
+    );
+  }, []);
 
   const cleanup = useCallback(() => {
     if (pauseTimerRef.current) {
@@ -55,46 +43,17 @@ export const useVoiceInput = (
     }
   }, []);
 
-  const stopListening = useCallback(() => {
-    isStoppingRef.current = true;
-    isStartingRef.current = false;
-    cleanup();
-
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // Ignore browser stop race conditions.
-      }
-      recognitionRef.current = null;
-    }
-
-    setIsListening(false);
-  }, [cleanup]);
-
   const startListening = useCallback(async () => {
-    if (isStartingRef.current) {
-      return;
-    }
+    if (isStartingRef.current) return;
+    if (recognitionRef.current && isListening) return;
 
-    if (recognitionRef.current && isListening) {
-      return;
-    }
+    isStartingRef.current = true;
 
     if (!isSupported) {
       setError("Speech recognition not supported");
       isStartingRef.current = false;
       return;
     }
-
-    const SpeechRecognition = getSpeechRecognitionConstructor();
-    if (!SpeechRecognition) {
-      setError("Speech recognition not supported");
-      isStartingRef.current = false;
-      return;
-    }
-
-    isStartingRef.current = true;
 
     try {
       await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -103,20 +62,21 @@ export const useVoiceInput = (
         isStoppingRef.current = true;
         try {
           recognitionRef.current.stop();
-        } catch {
-          // Ignore stop errors during restart.
-        }
+        } catch (e) {}
         recognitionRef.current = null;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
 
       isStoppingRef.current = false;
 
+      const SpeechRecognition =
+        (window as any).SpeechRecognition ||
+        (window as any).webkitSpeechRecognition;
       const recognition = new SpeechRecognition();
+
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.lang = "en-US";
-      recognition.maxAlternatives = 1;
 
       recognition.onstart = () => {
         setIsListening(true);
@@ -124,66 +84,62 @@ export const useVoiceInput = (
         isStartingRef.current = false;
       };
 
-      recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
+      recognition.onerror = (event: any) => {
         if (event.error === "not-allowed") {
           setError("Microphone access denied.");
           setIsListening(false);
-          isStartingRef.current = false;
-        } else if (event.error === "network") {
-          setError("Network error. Check your connection.");
+        } else if (event.error === "no-speech") {
+          // Ignore
         }
       };
 
       recognition.onend = () => {
         if (!isStoppingRef.current && recognitionRef.current === recognition) {
           setTimeout(() => {
-            if (!isStoppingRef.current && recognitionRef.current === recognition) {
+            if (
+              !isStoppingRef.current &&
+              recognitionRef.current === recognition
+            ) {
               try {
                 recognition.start();
-              } catch {
+              } catch (e) {
                 setIsListening(false);
-                isStartingRef.current = false;
               }
             }
           }, 100);
         } else {
           setIsListening(false);
-          isStartingRef.current = false;
         }
       };
 
-      recognition.onresult = (event: SpeechRecognitionEvent) => {
-        let interimTranscript = "";
-        let newFinalTranscript = "";
+      recognition.onresult = (event: any) => {
+        let interim = "";
+        let newFinal = "";
 
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
           const transcript = event.results[i][0].transcript;
-
           if (event.results[i].isFinal) {
-            newFinalTranscript += `${transcript} `;
+            newFinal += transcript + " ";
           } else {
-            interimTranscript += transcript;
+            interim += transcript;
           }
         }
 
-        if (newFinalTranscript) {
-          finalTranscriptRef.current += newFinalTranscript;
+        if (newFinal) {
+          finalTranscriptRef.current += newFinal;
           setFinalTranscript(finalTranscriptRef.current);
         }
 
-        const fullLiveTranscript = finalTranscriptRef.current + interimTranscript;
-        setLiveTranscript(fullLiveTranscript);
-
+        const fullLive = finalTranscriptRef.current + interim;
+        setLiveTranscript(fullLive);
         cleanup();
 
-        if (fullLiveTranscript.trim()) {
+        if (fullLive.trim()) {
           pauseTimerRef.current = setTimeout(() => {
             if (finalTranscriptRef.current.trim() && onFinalTranscript) {
-              const completeAnswer = finalTranscriptRef.current.trim();
-
+              const complete = finalTranscriptRef.current.trim();
               stopListening();
-              onFinalTranscript(completeAnswer);
-
+              onFinalTranscript(complete);
               finalTranscriptRef.current = "";
               setFinalTranscript("");
               setLiveTranscript("");
@@ -194,11 +150,26 @@ export const useVoiceInput = (
 
       recognitionRef.current = recognition;
       recognition.start();
-    } catch {
+    } catch (err) {
       setError("Failed to start speech recognition");
       isStartingRef.current = false;
     }
-  }, [isListening, isSupported, onFinalTranscript, cleanup, stopListening]);
+  }, [isSupported, isListening, onFinalTranscript, cleanup]);
+
+  const stopListening = useCallback(() => {
+    isStoppingRef.current = true;
+    isStartingRef.current = false;
+    cleanup();
+
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch (e) {}
+      recognitionRef.current = null;
+    }
+
+    setIsListening(false);
+  }, [cleanup]);
 
   const resetTranscript = useCallback(() => {
     finalTranscriptRef.current = "";
@@ -210,14 +181,11 @@ export const useVoiceInput = (
   useEffect(() => {
     return () => {
       isStoppingRef.current = true;
-      isStartingRef.current = false;
       cleanup();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
-        } catch {
-          // Ignore browser teardown errors.
-        }
+        } catch (e) {}
       }
     };
   }, [cleanup]);

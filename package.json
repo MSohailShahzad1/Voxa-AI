@@ -1,14 +1,16 @@
 {
-  "name": "voxa-ai",
-  "version": "0.1.0",
+  "name": "personaflow-ai",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "next lint"
   },
   "dependencies": {
+    "@supabase/ssr": "^0.10.2",
+    "@supabase/supabase-js": "^2.103.0",
     "chart.js": "^4.5.1",
     "face-api.js": "^0.22.2",
     "groq-sdk": "^1.1.2",

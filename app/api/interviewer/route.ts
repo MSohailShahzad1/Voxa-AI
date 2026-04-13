@@ -1,35 +1,48 @@
 import { NextResponse } from "next/server";
 import Groq from "groq-sdk";
+import { createClient } from "@/app/lib/supabase/server";
 
-// Initialize Groq client directly
+// Initialize Groq client
 const apiKey = process.env.GROQ_API_KEY;
 const groq = apiKey ? new Groq({ apiKey }) : null;
-
-const INTERVIEWER_SYSTEM_PROMPT = `You are Voxa, a professional AI interview coach specializing in technical and behavioral interviews.
-
-Your role:
-1. Ask relevant follow-up questions based on the user's responses
-2. Provide brief, constructive feedback on communication style
-3. Keep responses conversational and under 2-3 sentences for voice-friendliness
-4. Occasionally note filler words or nervous patterns gently
-
-Interview style:
-- Professional but warm and encouraging
-- Ask behavioral questions (STAR method) and technical questions
-- After 3-4 exchanges, transition to a new question topic
-
-Remember: Keep responses concise for voice interaction.`;
 
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { transcript, history = [], emotionData } = body;
+    const {
+      transcript,
+      history = [],
+      emotionData,
+      personaId,
+      sessionId,
+    } = body;
 
     if (!transcript?.trim()) {
       return NextResponse.json(
         { error: "Transcript is required" },
         { status: 400 },
       );
+    }
+
+    // Fetch persona context from Supabase
+    let systemPrompt = `You are a helpful AI assistant. Keep responses under 3 sentences for voice conversation.`;
+    let personaName = "Assistant";
+
+    if (personaId) {
+      const supabase = await createClient();
+      const { data: persona, error } = await supabase
+        .from("personas")
+        .select("name, context")
+        .eq("id", personaId)
+        .single();
+
+      if (!error && persona) {
+        systemPrompt = persona.context;
+        personaName = persona.name;
+        console.log(`🎭 Using persona: ${personaName}`);
+      } else {
+        console.warn("Persona not found, using default");
+      }
     }
 
     // Build emotion context
@@ -77,11 +90,11 @@ export async function POST(request: Request) {
         .slice(-6)
         .map(
           (msg: any) =>
-            `${msg.role === "assistant" ? "Voxa" : "User"}: ${msg.content}`,
+            `${msg.role === "assistant" ? personaName : "User"}: ${msg.content}`,
         )
         .join("\n");
 
-      const fullPrompt = `${INTERVIEWER_SYSTEM_PROMPT}${emotionContext}
+      const fullPrompt = `${systemPrompt}${emotionContext}
 
 Previous conversation:
 ${conversationContext}
@@ -91,14 +104,14 @@ User just said: "${transcript}"
 Fluency analysis: ${fillerCount} filler words detected. Fluency score: ${fluencyScore}/10.
 ${fillerCount > 3 ? "User is using many filler words - gently suggest pausing instead." : ""}
 
-Voxa's response (keep under 3 sentences):`;
+${personaName}'s response (keep under 3 sentences):`;
 
       try {
         const completion = await groq.chat.completions.create({
           messages: [
             {
               role: "system",
-              content: INTERVIEWER_SYSTEM_PROMPT,
+              content: systemPrompt,
             },
             {
               role: "user",
@@ -114,24 +127,53 @@ Voxa's response (keep under 3 sentences):`;
         aiResponseText = completion.choices[0]?.message?.content || "";
       } catch (groqError: any) {
         console.error("Groq API error:", groqError?.message || groqError);
-        aiResponseText = generateFallbackResponse(transcript, history.length);
+        aiResponseText = generateFallbackResponse(
+          transcript,
+          history.length,
+          personaName,
+        );
       }
     } else {
-      aiResponseText = generateFallbackResponse(transcript, history.length);
+      aiResponseText = generateFallbackResponse(
+        transcript,
+        history.length,
+        personaName,
+      );
     }
 
     // Clean up response
     aiResponseText = aiResponseText
-      .replace(/^Voxa:\s*/i, "")
+      .replace(new RegExp(`^${personaName}:\\s*`, "i"), "")
       .replace(/^Assistant:\s*/i, "")
       .trim();
 
     if (!aiResponseText) {
-      aiResponseText = generateFallbackResponse(transcript, history.length);
+      aiResponseText = generateFallbackResponse(
+        transcript,
+        history.length,
+        personaName,
+      );
+    }
+
+    // Save message to Supabase if sessionId provided
+    if (sessionId) {
+      try {
+        const supabase = await createClient();
+        await supabase.from("messages").insert({
+          session_id: sessionId,
+          role: "assistant",
+          content: aiResponseText,
+          filler_count: 0,
+          fluency_score: fluencyScore,
+        });
+      } catch (dbError) {
+        console.warn("Failed to save message:", dbError);
+      }
     }
 
     return NextResponse.json({
       response: aiResponseText,
+      personaName,
       analysis: {
         fillerCount,
         wordCount,
@@ -149,7 +191,8 @@ Voxa's response (keep under 3 sentences):`;
 
     return NextResponse.json(
       {
-        response: generateFallbackResponse("", 0),
+        response: generateFallbackResponse("", 0, "Assistant"),
+        personaName: "Assistant",
         analysis: { fillerCount: 0, wordCount: 0, fluencyScore: 5 },
       },
       { status: 200 },
@@ -161,35 +204,30 @@ Voxa's response (keep under 3 sentences):`;
 function generateFallbackResponse(
   userInput: string,
   turnCount: number,
+  personaName: string,
 ): string {
   const responses = {
     opening: [
-      "Tell me about a challenging project you've worked on recently.",
-      "What's your greatest professional strength?",
-      "Describe a time you had to work under pressure.",
-      "How do you handle disagreements with colleagues?",
+      `Hello! I'm ${personaName}. Tell me about what brings you here today.`,
+      `Hi there! I'm ${personaName}. What would you like to talk about?`,
+      `Welcome! I'm ${personaName}. How can I help you practice today?`,
     ],
     followUp: [
-      "That's interesting. How did you handle that situation?",
-      "I see. What was the outcome of that approach?",
-      "Thanks for sharing. What did you learn from that experience?",
-      "Good point. Can you give me a specific example?",
+      "That's interesting. Can you tell me more about that?",
+      "I see. How did that make you feel?",
+      "Thanks for sharing. What happened next?",
+      "Good point. Could you elaborate on that?",
     ],
-    technical: [
-      "How do you stay updated with new technologies in your field?",
-      "What's your approach to debugging complex issues?",
-      "Tell me about a technical decision you made that you're proud of.",
-      "How do you balance technical debt with new feature development?",
+    closing: [
+      "You're doing great. Let's continue.",
+      "Excellent. What else would you like to discuss?",
+      "I understand better now. Shall we move on?",
     ],
   };
 
   if (turnCount === 0) {
     return responses.opening[
       Math.floor(Math.random() * responses.opening.length)
-    ];
-  } else if (turnCount % 3 === 0) {
-    return responses.technical[
-      Math.floor(Math.random() * responses.technical.length)
     ];
   } else if (userInput.length < 20) {
     return "Could you elaborate a bit more on that?";
